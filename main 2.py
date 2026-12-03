@@ -13,12 +13,14 @@ PIN_SCL = 22
 PAGE_PINS = [18, 19, 23, 25, 26]  # P1, P2, P3, P4, P5
 PIN_ALGO_BTN = 27
 PIN_RESET_BTN = 32
+PIN_FRAMES_BTN = 14               # Optional toggle button for 3 vs 4 frames
 
-PIN_LED_HIT = 4      # Green LED (moved from 16 to 4)
-PIN_LED_FAULT = 5    # Red LED (moved from 17 to 5)
+PIN_LED_HIT = 4      # Green LED
+PIN_LED_FAULT = 5    # Red LED
 PIN_BUZZER = 33      # Optional buzzer
 
-NUM_FRAMES = 3
+MAX_FRAMES = 4
+DEFAULT_ACTIVE_FRAMES = 3
 DEBOUNCE_MS = 50
 LED_PULSE_MS = 900
 
@@ -33,6 +35,7 @@ led_fault.value(0)
 
 buzzer_pwm = PWM(Pin(PIN_BUZZER))
 buzzer_pwm.duty_u16(0)
+
 
 # ---------------- DEBOUNCED BUTTON CLASS ----------------
 class DebouncedButton:
@@ -60,12 +63,14 @@ class DebouncedButton:
 page_buttons = [DebouncedButton(p) for p in PAGE_PINS]
 algo_button = DebouncedButton(PIN_ALGO_BTN)
 reset_button = DebouncedButton(PIN_RESET_BTN)
+frames_button = DebouncedButton(PIN_FRAMES_BTN)
 
 # ---------------- MEMORY MODEL STATE ----------------
 # 0 means empty frame; 1..5 represent pages P1..P5
-frames = [0] * NUM_FRAMES
-frame_insert_seq = [0] * NUM_FRAMES
-frame_last_used = [0] * NUM_FRAMES
+active_frames = DEFAULT_ACTIVE_FRAMES
+frames = [0] * MAX_FRAMES
+frame_insert_seq = [0] * MAX_FRAMES
+frame_last_used = [0] * MAX_FRAMES
 
 global_step_counter = 0
 use_lru = False  # False = FIFO, True = LRU
@@ -86,7 +91,7 @@ def play_tone(freq_hz, duration_ms, now_ms):
     global tone_end_ms
     if freq_hz > 0 and duration_ms > 0:
         buzzer_pwm.freq(freq_hz)
-        buzzer_pwm.duty_u16(16384)  # ~25% duty cycle
+        buzzer_pwm.duty_u16(32768)
         tone_end_ms = time.ticks_add(now_ms, duration_ms)
 
 
@@ -119,49 +124,64 @@ def fmt_page(page_num):
     return "--" if page_num == 0 else "P{}".format(page_num)
 
 
+def active_frame_list():
+    return [fmt_page(frames[i]) for i in range(active_frames)]
+
+
 def update_oled():
     oled.fill(0)
 
-    # Line 1: Header & Algorithm
+    # Line 1: Header, Algorithm & Frame Count
     algo_label = "LRU" if use_lru else "FIFO"
-    oled.text("OS MEM [{}]".format(algo_label), 0, 0, 1)
-    oled.hline(0, 10, 128, 1)
+    oled.text("{} {}F".format(algo_label, active_frames), 0, 0, 1)
+    oled.hline(0, 9, 128, 1)
 
-    # Line 2: 3 Physical Memory Frames
-    f_line = "F1:{} F2:{} F3:{}".format(
-        fmt_page(frames[0]),
-        fmt_page(frames[1]),
-        fmt_page(frames[2]),
-    )
-    oled.text(f_line, 0, 14, 1)
+    # Line 2: Frames 1 & 2
+    line_f12 = "F1:{} F2:{}".format(fmt_page(frames[0]), fmt_page(frames[1]))
+    oled.text(line_f12, 0, 13, 1)
 
-    # Line 3: Current Request & Hit/Fault
+    # Line 3: Frame 3 and (if enabled) Frame 4
+    if active_frames == 4:
+        line_f34 = "F3:{} F4:{}".format(fmt_page(frames[2]), fmt_page(frames[3]))
+    else:
+        line_f34 = "F3:{}".format(fmt_page(frames[2]))
+    oled.text(line_f34, 0, 23, 1)
+
+    # Line 4: Request & Hit/Fault
     if not has_requested_once:
-        oled.text("Req:NONE Ready", 0, 26, 1)
+        oled.text("Req:NONE Ready", 0, 34, 1)
     else:
         status = "HIT!" if last_was_hit else "FAULT!"
-        oled.text("Req:P{} -> {}".format(current_request_page, status), 0, 26, 1)
+        oled.text("Req:P{} -> {}".format(current_request_page, status), 0, 34, 1)
 
-    # Line 4: Replaced Page
+    # Line 5: Replaced Page
     if has_requested_once and not last_was_hit and replaced_page > 0:
-        oled.text("Replaced: P{}".format(replaced_page), 0, 38, 1)
+        oled.text("Repl: P{}".format(replaced_page), 0, 44, 1)
     else:
-        oled.text("Replaced: NONE", 0, 38, 1)
+        oled.text("Repl: NONE", 0, 44, 1)
 
-    # Line 5: Counters
-    oled.text("Hits:{} Faults:{}".format(total_hits, total_faults), 0, 52, 1)
+    # Line 6: Counters
+    oled.text("Hit:{} Fault:{}".format(total_hits, total_faults), 0, 54, 1)
 
     oled.show()
 
 
-def reset_memory(now_ms):
+def clear_oled():
+    try:
+        oled.fill(0)
+        oled.show()
+    except Exception:
+        pass
+
+
+def reset_memory(now_ms, play_cue=True):
     global frames, frame_insert_seq, frame_last_used
     global global_step_counter, current_request_page, replaced_page
     global last_was_hit, has_requested_once, total_hits, total_faults, led_clear_ms
 
-    frames = [0] * NUM_FRAMES
-    frame_insert_seq = [0] * NUM_FRAMES
-    frame_last_used = [0] * NUM_FRAMES
+    frames = [0] * MAX_FRAMES
+    frame_insert_seq = [0] * MAX_FRAMES
+    frame_last_used = [0] * MAX_FRAMES
     global_step_counter = 0
     current_request_page = 0
     replaced_page = 0
@@ -173,9 +193,18 @@ def reset_memory(now_ms):
 
     led_hit.value(0)
     led_fault.value(0)
-    play_tone(900, 120, now_ms)
+    if play_cue:
+        play_tone(900, 120, now_ms)
     update_oled()
-    print("RESET -> Memory cleared")
+    print("RESET ({} frames) -> Memory cleared".format(active_frames))
+
+
+def toggle_frame_count(now_ms):
+    global active_frames
+    active_frames = 4 if active_frames == 3 else 3
+    play_tone(1050, 90, now_ms)
+    reset_memory(now_ms, play_cue=False)
+    print("Frame count -> {} frames".format(active_frames))
 
 
 def find_victim_frame():
@@ -183,7 +212,7 @@ def find_victim_frame():
     metrics = frame_last_used if use_lru else frame_insert_seq
     best_metric = metrics[0]
 
-    for i in range(1, NUM_FRAMES):
+    for i in range(1, active_frames):
         if metrics[i] < best_metric:
             best_metric = metrics[i]
             victim_idx = i
@@ -199,9 +228,9 @@ def handle_page_request(page_num, now_ms):
     has_requested_once = True
     replaced_page = 0
 
-    # 1. Check for existing page (avoids duplicates)
+    # 1. Check active frames for existing page
     hit_slot = -1
-    for i in range(NUM_FRAMES):
+    for i in range(active_frames):
         if frames[i] == page_num:
             hit_slot = i
             break
@@ -212,15 +241,15 @@ def handle_page_request(page_num, now_ms):
         frame_last_used[hit_slot] = global_step_counter
         trigger_indicators(True, now_ms)
         update_oled()
-        print("Req P{} -> HIT | Frames: {}".format(page_num, [fmt_page(x) for x in frames]))
+        print("Req P{} -> HIT | Frames: {}".format(page_num, active_frame_list()))
         return
 
-    # 2. Page Fault: use empty frame if available
+    # 2. Page Fault: use empty active frame if available
     last_was_hit = False
     total_faults += 1
 
     empty_slot = -1
-    for i in range(NUM_FRAMES):
+    for i in range(active_frames):
         if frames[i] == 0:
             empty_slot = i
             break
@@ -243,15 +272,70 @@ def handle_page_request(page_num, now_ms):
         "Req P{} -> FAULT (Repl: {}) | Frames: {}".format(
             page_num,
             fmt_page(replaced_page),
-            [fmt_page(x) for x in frames],
+            active_frame_list(),
         )
     )
+
+
+def run_belady_demo():
+    # Classic sequence showing Belady's Anomaly under FIFO:
+    # 3 frames -> 9 faults, 4 frames -> 10 faults
+    belady_seq = [1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5]
+    print("=== Belady's Anomaly Check: {} ===".format(belady_seq))
+
+    for policy_label, is_lru_mode in (("FIFO", False), ("LRU", True)):
+        for n_frames in (3, 4):
+            sim_frames = [0] * n_frames
+            sim_insert = [0] * n_frames
+            sim_used = [0] * n_frames
+            step = 0
+            faults = 0
+            hits = 0
+
+            for p in belady_seq:
+                step += 1
+                hit_idx = -1
+                for i in range(n_frames):
+                    if sim_frames[i] == p:
+                        hit_idx = i
+                        break
+                if hit_idx != -1:
+                    hits += 1
+                    sim_used[hit_idx] = step
+                else:
+                    faults += 1
+                    empty_idx = -1
+                    for i in range(n_frames):
+                        if sim_frames[i] == 0:
+                            empty_idx = i
+                            break
+                    if empty_idx != -1:
+                        sim_frames[empty_idx] = p
+                        sim_insert[empty_idx] = step
+                        sim_used[empty_idx] = step
+                    else:
+                        metric_arr = sim_used if is_lru_mode else sim_insert
+                        victim = 0
+                        for i in range(1, n_frames):
+                            if metric_arr[i] < metric_arr[victim]:
+                                victim = i
+                        sim_frames[victim] = p
+                        sim_insert[victim] = step
+                        sim_used[victim] = step
+
+            final_state = ["P{}".format(x) if x != 0 else "--" for x in sim_frames]
+            print(
+                "{} | {}F -> Hits: {}, Faults: {} | Final: {}".format(
+                    policy_label, n_frames, hits, faults, final_state
+                )
+            )
 
 
 def main():
     global use_lru
     update_oled()
-    print("OS Memory Model (MicroPython) ready.")
+    print("OS Memory Model (3/4 Frames + Belady) ready.")
+    print("Type run_belady_demo() in Thonny Shell to compare 3F vs 4F.")
 
     while True:
         now_ms = time.ticks_ms()
@@ -267,10 +351,20 @@ def main():
             update_oled()
             print("Algorithm -> {}".format("LRU" if use_lru else "FIFO"))
 
+        if frames_button.was_pressed(now_ms):
+            toggle_frame_count(now_ms)
+
         if reset_button.was_pressed(now_ms):
             reset_memory(now_ms)
 
         time.sleep_ms(5)
 
 
-main()
+try:
+    main()
+except KeyboardInterrupt:
+    clear_oled()
+    buzzer_pwm.duty_u16(0)
+    led_hit.value(0)
+    led_fault.value(0)
+    print("\nStopped and cleared OLED.")
